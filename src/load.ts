@@ -7,7 +7,7 @@
 // a signed byte in the record), so the root node's own header is read and
 // believed instead.
 
-import { VoxelkloudError } from "@voxelkloud/core";
+import { VoxelkloudError, createTransport } from "@voxelkloud/core";
 import type { LoadSourceOptions, PointCloudTransport } from "@voxelkloud/core";
 import { lasLayout } from "@voxelkloud/format-las";
 import { initLazCodec, readLasHeader } from "@voxelkloud/wasm-codecs";
@@ -23,8 +23,6 @@ const EXTRA_BYTES_RECORD_ID = 4;
 /** Enough of a node file to hold a LAS header and its VLR directory. */
 const NODE_HEAD_BYTES = 8192;
 
-const defaultFetch = (input: string, init?: RequestInit): Promise<Response> =>
-  globalThis.fetch(input, init);
 
 /** Both accepted inputs: the directory, or `ept.json` itself. */
 export function resolveEptUrls(input: string): {
@@ -127,10 +125,7 @@ export async function loadEptSource(
   const { base, manifest: manifestUrl } = resolveEptUrls(
     input instanceof URL ? input.href : input,
   );
-  const transport: PointCloudTransport = {
-    fetch: options.fetch ?? defaultFetch,
-    requestInit: options.requestInit,
-  };
+  const transport: PointCloudTransport = createTransport(options);
 
   // The engine already fetched this while identifying the format; fetching it
   // again would cost every load a duplicate round trip.
