@@ -15,9 +15,13 @@ import type {
   PointReader,
   ReadPointsOptions,
 } from "@voxelkloud/core";
-import { createLasDecodePlan, decodeLasRecords } from "@voxelkloud/format-las";
+import {
+  LasDecodePool,
+  createLasDecodePlan,
+  decodeLasRecords,
+} from "@voxelkloud/format-las";
 import type { LasDecodePlan } from "@voxelkloud/format-las";
-import { decodeLazFile } from "@voxelkloud/wasm-codecs";
+import { lazNodeRecords } from "./laz-node.js";
 import type { EptNodePayload, EptSource } from "./types.js";
 
 type EptNode = PointCloudNode & {
@@ -34,6 +38,8 @@ const EXTENSION = {
 
 export interface EptPointReader extends PointReader {
   readonly plan: LasDecodePlan;
+  /** Workers decoding right now. `0` means decoding on the calling thread. */
+  readonly decodeWorkers: number;
 }
 
 /** Open a reader over one EPT dataset. */
@@ -55,6 +61,25 @@ export function openEptPoints(
   const extension = EXTENSION[dataType];
   const decompress: NodeDecompress | undefined = options.decompress;
   let disposed = false;
+
+  // Only `laszip` is worth a worker: `binary` has nothing to decompress, and
+  // the zstandard hook is the caller's function, which cannot be cloned across.
+  const pool =
+    dataType !== "laszip" || options.decodeWorkers === false
+      ? undefined
+      : new LasDecodePool<undefined, string>({
+          // Spelled out here and not in the pool: a bundler only emits a worker
+          // whose URL it can see.
+          spawn: () =>
+            new Worker(new URL("./decode-worker.js", import.meta.url), {
+              type: "module",
+            }),
+          plan,
+          setup: undefined,
+          ...(typeof options.decodeWorkers === "number"
+            ? { workers: options.decodeWorkers }
+            : {}),
+        });
 
   const urlFor = (node: PointNodeRef): string => {
     const key = (node as unknown as EptNode).payload?.key ?? node.name;
@@ -97,6 +122,10 @@ export function openEptPoints(
   return {
     plan,
 
+    get decodeWorkers(): number {
+      return pool?.size ?? 0;
+    },
+
     hasPayload(node: PointCloudNode) {
       // Every EPT node with points has a file named after its key, and a
       // placeholder for an unfetched hierarchy page has neither.
@@ -127,21 +156,17 @@ export function openEptPoints(
       if (dataType === "binary") {
         records = bytes;
       } else if (dataType === "laszip") {
-        const decoded = decodeLazFile(bytes);
-        try {
-          if (decoded.pointSize !== plan.stride) {
-            throw new VoxelkloudError(
-              "unsupported-point-data",
-              `${url} holds ${decoded.pointSize}-byte records but the dataset ` +
-                `was opened against ${plan.stride}-byte ones. Every node of an ` +
-                `EPT dataset must share one point format.`,
-              { url },
-            );
-          }
-          records = decoded.points;
-        } finally {
-          decoded.free();
+        if (pool !== undefined && pool.size > 0) {
+          return pool.decode({
+            payload: bytes,
+            node,
+            computeBounds: read.computeBounds ?? plan.computeBounds,
+            job: url,
+            signal: read.signal,
+          });
         }
+        read.signal?.throwIfAborted();
+        records = lazNodeRecords(bytes, plan.stride, url);
       } else {
         if (decompress === undefined) {
           throw new VoxelkloudError(
@@ -178,6 +203,7 @@ export function openEptPoints(
 
     dispose() {
       disposed = true;
+      pool?.dispose();
     },
   };
 }
